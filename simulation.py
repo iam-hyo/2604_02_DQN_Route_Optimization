@@ -6,177 +6,169 @@ import matplotlib.animation as animation
 import networkx as nx
 from environment import RoadNetworkEnv
 from model import QNetwork
-from data.traffic_config import TRAFFIC_PARAMS
 
 def generate_simulation_data(env, model):
-    """DQN 모델로 경로를 추론하고, 애니메이션을 위한 초단위(Time-Series) 데이터를 생성합니다."""
+    """DQN 모델로 경로를 추론하고, 애니메이션용 초단위 시계열 데이터를 생성합니다."""
     state = env.reset()
+    env.current_time = 0.0 # 시각화용 시간 고정
     done = False
     
-    # 애니메이션 기록용 데이터
+    # 🌟 [여기에 추가하세요!] 노드 번역기 생성
+    node_list = sorted(list(env.nodes.keys()))
+    node_to_idx = {node: idx for idx, node in enumerate(node_list)}
+
     history = {
-        'time': [], 'x': [], 'y': [], 'speed': [], 
-        'reward': [], 'wait': [], 'accel': [], 'distance': []
+        'time': [], 'x': [], 'y': [], 'reward': [], 
+        'wait': [], 'fuel': [], 'event': []
     }
     
     current_time = 0.0
     total_reward = 0.0
-    total_distance = 0.0
+    total_fuel = 0.0
     
-    path_nodes = [env.start_node]
-    curr_pos = np.array(env.nodes[env.start_node])
+    curr_node = env.start_node
+    curr_pos = np.array(env.nodes[curr_node])
     
     while not done:
-        adj_nodes = env.adj[env.current_node]
+        adj_nodes = env.get_valid_actions()
         state_tensor = torch.FloatTensor(state).unsqueeze(0)
         with torch.no_grad():
             q_values = model(state_tensor)
         
-        valid_q = {node: q_values[0][node-1].item() for node in adj_nodes}
+        valid_q = {node: q_values[0][node_to_idx[node]].item() for node in adj_nodes}
         action = max(valid_q, key=valid_q.get)
+        next_pos = np.array(env.nodes[action])
         
-        # 스텝 실행
         next_state, reward, done, info = env.step(action)
-        path_nodes.append(action)
         
-        target_pos = np.array(env.nodes[action])
-        travel_time = info['travel_time']
-        wait_time = info['wait_time']
+        t_time = info.get('travel_time', 0)
+        w_time = info.get('wait_time', 0)
+        fuel = info.get('fuel_cost', 0)
         
-        # 1. 대기 시간(Red Light) 기록
-        if wait_time > 0:
-            for t in np.linspace(0, wait_time, int(wait_time)):
-                current_time += 1
-                history['time'].append(current_time)
-                history['x'].append(curr_pos[0])
-                history['y'].append(curr_pos[1])
-                history['speed'].append(0) # 정지
-                history['wait'].append(wait_time)
-                history['accel'].append(0)
-                history['reward'].append(total_reward)
-                history['distance'].append(total_distance)
-        
-        # 2. 이동 시간(Green Light) 기록
-        speed_mps = 100 / travel_time # m/s
-        for t in np.linspace(0, travel_time, int(travel_time)):
-            current_time += 1
-            ratio = t / travel_time
-            interp_pos = curr_pos + (target_pos - curr_pos) * ratio
+        # 1. 주행 구간 보간 (1초 단위 프레임 생성)
+        steps = max(int(t_time), 1)
+        for i in range(steps):
+            ratio = i / steps
+            pos = curr_pos + (next_pos - curr_pos) * ratio
+            current_time += (t_time / steps)
             
             history['time'].append(current_time)
-            history['x'].append(interp_pos[0])
-            history['y'].append(interp_pos[1])
-            history['speed'].append(speed_mps * 3.6) # km/h 변환
+            history['x'].append(pos[0])
+            history['y'].append(pos[1])
             history['wait'].append(0)
-            history['accel'].append(2.0 if t < 2 else 0.0) # 출발 시 가속도 묘사
-            
-            # 보상은 도착 시점에 반영
-            history['reward'].append(total_reward + (reward * ratio)) 
-            history['distance'].append(total_distance + (100 * ratio))
-            
-        curr_pos = target_pos
+            history['fuel'].append(total_fuel)
+            history['reward'].append(total_reward)
+            history['event'].append('Driving')
+
+        # 2. 대기 구간 보간 (신호등 대기)
+        if w_time > 0:
+            wait_steps = int(w_time)
+            for i in range(wait_steps):
+                current_time += 1
+                history['time'].append(current_time)
+                history['x'].append(next_pos[0])
+                history['y'].append(next_pos[1])
+                history['wait'].append(w_time - i) # 남은 대기 시간
+                history['fuel'].append(total_fuel)
+                history['reward'].append(total_reward)
+                history['event'].append('Waiting')
+
+        curr_node = action
+        curr_pos = next_pos
         total_reward += reward
-        total_distance += 100
+        total_fuel += fuel
         state = next_state
         
-        if len(path_nodes) > 40: break
-        
-    return history, path_nodes
+    return history
 
-def run_dashboard():
-    # 1. 환경 및 모델 로드
+def run_simulation():
     with open('data/topology.json', 'r') as f:
         topology = json.load(f)
-    env = RoadNetworkEnv(topology)
-    model = QNetwork(state_size=env.state_size, action_size=env.action_size)
+        
+    env = RoadNetworkEnv(topology, start_hour=7.0)
+    model = QNetwork(env.state_size, env.action_size)
     model.load_state_dict(torch.load("model.pth"))
     model.eval()
 
-    # 2. 시뮬레이션 데이터 생성
-    hist, path = generate_simulation_data(env, model)
-    if not hist['time']:
-        print("데이터 생성 실패. 모델이 학습되지 않았습니다.")
-        return
+    hist = generate_simulation_data(env, model)
+    if not hist['time']: return
 
-    # 3. UI 레이아웃 설정 (GridSpec)
-    fig = plt.figure(figsize=(14, 9))
-    fig.canvas.manager.set_window_title("DQN Autonomous Navigation Dashboard")
-    gs = fig.add_gridspec(3, 2, height_ratios=[1, 4, 3])
-
-    # [영역 1] 상단 헤더 (텍스트 정보)
-    ax_header = fig.add_subplot(gs[0, :])
-    ax_header.axis('off')
-    txt_header = ax_header.text(0.5, 0.5, "", fontsize=14, ha='center', va='center', weight='bold', 
-                                bbox=dict(facecolor='black', alpha=0.8, edgecolor='none', pad=10), color='cyan')
-
-    # [영역 2] 2D 시뮬레이션 맵 (좌측)
-    ax_map = fig.add_subplot(gs[1:, 0])
-    ax_map.set_title("2D Grid Simulation & Traffic Lights")
-    ax_map.set_xlim(-0.5, 4.5)
-    ax_map.set_ylim(-0.5, 4.5)
-    ax_map.grid(True, linestyle='--', alpha=0.5)
+    # --- 시각화 설정 ---
+    fig, ax = plt.subplots(figsize=(10, 8))
     
-    # 노드 및 링크 그리기
+    # 도로망 그리기
     for link in topology['links']:
-        p1 = env.nodes[link['src']]
-        p2 = env.nodes[link['dst']]
-        ax_map.plot([p1[0], p2[0]], [p1[1], p2[1]], color='gray', alpha=0.3, lw=2)
-    
-    # 노드(신호등) 스캐터
+        p1, p2 = env.nodes[str(link['src'])], env.nodes[str(link['dst'])]
+        ax.plot([p1[0], p2[0]], [p1[1], p2[1]], 'gray', lw=2, zorder=1)
+
+    # 교차로(노드)를 그릴 Scatter 준비
     node_x = [pos[0] for pos in env.nodes.values()]
     node_y = [pos[1] for pos in env.nodes.values()]
-    scat_lights = ax_map.scatter(node_x, node_y, s=300, c='green', edgecolors='black', zorder=2)
+    node_ids = list(env.nodes.keys())
     
-    # 에이전트(차량) 마커
-    car_marker, = ax_map.plot([], [], marker='s', color='blue', markersize=12, zorder=3)
+    # 신호등 상태를 보여줄 노드 산점도
+    nodes_scatter = ax.scatter(node_x, node_y, s=300, c='gray', zorder=2, edgecolors='black')
+    
+    # 자동차 마커
+    car_marker, = ax.plot([], [], 'ro', markersize=12, zorder=3, label="Agent Car")
+    
+    # 상단 정보 텍스트 (시간, 연료, 보상)
+    txt_header = ax.text(0.05, 0.95, "", transform=ax.transAxes, fontsize=12, 
+                         bbox=dict(facecolor='white', alpha=0.8, edgecolor='black'))
 
-    # [영역 3] 시간-거리 그래프 (우측 하단)
-    ax_graph = fig.add_subplot(gs[1:, 1])
-    ax_graph.set_title("Time-Distance Realtime Plot")
-    ax_graph.set_xlabel("Time (sec)")
-    ax_graph.set_ylabel("Distance (m)")
-    ax_graph.set_xlim(0, max(hist['time']) + 10)
-    ax_graph.set_ylim(0, max(hist['distance']) + 100)
-    ax_graph.grid(True)
-    
-    line_dist, = ax_graph.plot([], [], color='orange', lw=2, label="Travel Distance")
-    
-    # 정지 구간(Red Light) 하이라이트용
-    red_zones = []
+    def _get_signal_color(node_id, abs_time):
+        """현재 시간에 해당 노드의 신호등이 무슨 색인지 계산"""
+        sig = env.signal_db.get(node_id)
+        if not sig: return 'gray'
+        
+        cycle = sig['cycle_length']
+        local_time = (abs_time + sig['offset']) % cycle
+        
+        passed_time = 0
+        for phase, duration in zip(sig['sequence'], sig['durations']):
+            if passed_time <= local_time < passed_time + duration:
+                if phase == 'green': return 'limegreen' # 직진
+                if phase == 'left': return 'dodgerblue' # 좌회전 (파란색)
+                if phase == 'yellow': return 'gold'     # 황색
+                if phase == 'red': return 'tomato'      # 적색
+            passed_time += duration
+        return 'gray'
 
-    # 4. 애니메이션 업데이트 함수
     def update(frame):
         t = hist['time'][frame]
+        abs_time = env.start_time_sec + t
         
         # 헤더 업데이트
-        header_text = (f"⏱ Time: {t:0.1f}s  |  🏎 Speed: {hist['speed'][frame]:0.1f} km/h  |  "
-                       f"🚀 Accel: {hist['accel'][frame]:0.1f} m/s²\n"
-                       f"⏳ Wait: {hist['wait'][frame]:0.1f}s  |  💰 Reward: {hist['reward'][frame]:0.1f}")
+        header_text = (f"⏱ Time: 07:{int(t//60):02d}:{int(t%60):02d} ({hist['event'][frame]})\n"
+                       f"⛽ Fuel Used: {hist['fuel'][frame]:.1f} L\n"
+                       f"⏳ Wait Left: {hist['wait'][frame]:.0f} s\n"
+                       f"💰 Reward: {hist['reward'][frame]:.0f}")
         txt_header.set_text(header_text)
         
-        # 차량 이동 업데이트
+        # 차량 이동
         car_marker.set_data([hist['x'][frame]], [hist['y'][frame]])
         
-        # 신호등 상태 업데이트 (주기 계산)
-        cycle = TRAFFIC_PARAMS['signal']['cycle_length']
-        colors = []
-        for i, (nx, ny) in enumerate(env.nodes.values()):
-            # 간단한 2D 신호 로직 시각화 (가로세로 위상 교차)
-            # x, y 좌표를 활용해 오프셋을 다르게 줌
-            offset = (nx + ny) * 5 
-            is_green = ((t + offset) % cycle) < (cycle * 0.5)
-            colors.append('limegreen' if is_green else 'crimson')
-        scat_lights.set_color(colors)
+        # 전체 교차로 신호등 색상 실시간 업데이트
+        colors = [_get_signal_color(nid, abs_time) for nid in node_ids]
+        nodes_scatter.set_color(colors)
+        nodes_scatter.set_edgecolors('black')
         
-        # 그래프 업데이트
-        line_dist.set_data(hist['time'][:frame], hist['distance'][:frame])
-        
-        return txt_header, car_marker, scat_lights, line_dist
+        return car_marker, nodes_scatter, txt_header
 
-    # 애니메이션 실행 (interval=50은 재생 속도 조절)
-    ani = animation.FuncAnimation(fig, update, frames=len(hist['time']), interval=30, blit=False)
-    plt.tight_layout()
+    ani = animation.FuncAnimation(fig, update, frames=len(hist['time']), interval=100, blit=False)
+
+    # ==========================================
+    # 🌟 [추가된 부분] GIF로 저장하는 코드
+    # ==========================================
+    # print("🎬 GIF 파일로 저장 중입니다. (약 10~30초 정도 소요됩니다...)")
+    # # fps=15 정도면 용량과 부드러움이 PPT에 딱 적당합니다.
+    # ani.save("traffic_simulation.gif", writer="pillow", fps=15) 
+    # print("✅ 'traffic_simulation.gif' 저장 완료! (PPT에 바로 드래그해서 넣으세요)")
+    # ==========================================
+    
+    plt.title("Traffic Signal & Routing Simulation")
+    plt.axis('off')
     plt.show()
 
 if __name__ == "__main__":
-    run_dashboard()
+    run_simulation()
